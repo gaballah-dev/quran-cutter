@@ -27,7 +27,16 @@
 - القص آلي. اسمع أماكن اللزق، خصوصًا في التسجيلات اللي صوتها بعيد.
 - وقفات القارئ بين الآيات بتفضل زي ما هي. اللي بيتشال هو السكتة اللي بين الركعتين.
 
-## التركيب على جهاز جديد
+## التحميل
+
+[نزّل QuranCutter.zip](https://github.com/gaballah-dev/quran-cutter/releases/latest/download/QuranCutter.zip) (حوالي 240 ميجا). لازم ويندوز 10 أو 11 (64 بت)، ومش محتاج Python.
+
+1. كليك يمين على الملف، وبعدها Extract All.
+2. افتح الفولدر ودوس مرتين على `Install`.
+3. لو ويندوز قال "Windows protected your PC": دوس More info، وبعدها Run anyway. الأداة من غير توقيع رقمي.
+4. افتح "قص التلاوة" من سطح المكتب.
+
+## التركيب من الكود
 
 محتاج ويندوز وPython 3.13. النموذج (حوالي 140 ميجا) مش موجود في الريبو لأن حجمه أكبر من حد GitHub، فبينزل لوحده:
 
@@ -49,6 +58,7 @@ py -3.13 -m venv .venv
 | `app.py`، `screen.html` | الدور والنتايج والشاشة، على `127.0.0.1:8777` |
 | `start.bat` | تشغيل بشباك أوامر، لو احتجت تشوف رسايل الأخطاء |
 | `work/` | نتايج التحليل والدور. مسحها بيخلّي الأداة تبدأ من الأول |
+| `packaging/` | بناء نسخة التحميل: `.venv\Scripts\python packaging\build.py` |
 | `tests/` | `.venv\Scripts\python -m unittest discover tests` |
 
 - النموذج: [OdyAsh/faster-whisper-base-ar-quran](https://huggingface.co/OdyAsh/faster-whisper-base-ar-quran)، نسخة من tarteel-ai/whisper-base-ar-quran، ترخيص Apache 2.0.

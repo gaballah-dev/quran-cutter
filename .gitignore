@@ -9,3 +9,4 @@ output/
 .claude/settings.local.json
 *.log
 Thumbs.db
+dist/
