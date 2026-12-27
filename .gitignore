@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+model/
+work/
+output/
+.idea/
+.vscode/
+.claude/settings.local.json
+*.log
+Thumbs.db
