@@ -267,7 +267,7 @@ def improve(j, data, given):
 def named(j, data):
     """Where to save: a recording called only by a number is named after its surahs."""
     old = Path(j["target"])
-    name = j["root"] and pipeline.NUMBERED.fullmatch(Path(j["name"]).stem) and pipeline.surah_name(data["sections"], pipeline.tools()[0])
+    name = j["root"] and pipeline.NUMBERED.fullmatch(Path(j["name"]).stem) and pipeline.surah_name(data, pipeline.tools()[0])
     if not name:
         return old
     with lock:

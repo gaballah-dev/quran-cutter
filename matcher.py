@@ -57,6 +57,8 @@ class Mushaf:
         for i, w in enumerate(uniq):
             self.codes[i, :len(w)] = [ord(c) for c in w]
         self.surah = np.array([r[0] for r in self.ref])
+        self.upto = np.concatenate([[0], np.cumsum([len(w) for w in folded])])      # letters before each word
+        self.letters = np.array([ord(c) for w in folded for c in w], np.int16)
         self._sim = lru_cache(maxsize=3000)(self._similarity)      # about 60 KB a word
 
     def _similarity(self, w):
@@ -84,6 +86,29 @@ class Mushaf:
             return None
         s, w = self._sim(f), 2.2 * min(len(f), 5) / 4
         return ((s - 0.55) * w)[self.uid]
+
+
+    def seek(self, said, lo=0, hi=None):
+        """Where between two words of the text a string of letters fits best, counted as in pipeline.go_on:
+        (score, best score elsewhere, last letter that fits, the word of the text it ends in)."""
+        text = self.letters[self.upto[lo]:self.upto[len(self.words) if hi is None else hi]]
+        at = np.arange(len(text) + 1) * 0.7
+        row, top, best = np.zeros(len(at)), np.zeros(len(at)), (0.0, 0, 0)
+        for k, c in enumerate(said):
+            v = np.zeros(len(at))
+            np.maximum(row[:-1] + np.where(text == c, 1.0, -0.8), row[1:] - 0.7, out=v[1:])
+            np.maximum(v, 0, out=v)
+            v += at
+            np.maximum.accumulate(v, out=v)
+            v -= at
+            row = v
+            np.maximum(top, row, out=top)
+            j = int(row.argmax())
+            if row[j] > best[0]:
+                best = float(row[j]), k, j
+        score, k, j = best
+        top[max(0, j - 400):j + 400] = 0
+        return score, float(top.max()), k, int(np.searchsorted(self.upto, self.upto[lo] + j)) - 1
 
 
 def _advance(score, garbage):

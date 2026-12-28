@@ -77,6 +77,83 @@ class Matching(unittest.TestCase):
         self.assertEqual([int(M.surah[q[k[0]]]) for k in r], [1, 103, 1])     # and nothing after the last one
         self.assertEqual((ws[r[1][0]]["w"], ws[r[1][-1]]["w"]), ("وإن", "صبر"))
 
+    def test_badly_heard_ayat_beside_a_reading_are_kept(self):
+        heard = "قالوا نعمل الحسن أنها عاكفين قال لا يستون قل المدعون أو ينفعونهم يومئوبون قالوا يومئذ آباء لا كاني"     # 26:71-74, as written
+        read = ayah(26, 74, 5) + [w for k in range(75, 80) for w in ayah(26, k)]
+        for ws in (stream(heard, 1, read), stream("الله اكبر", 3, heard, 1, read)):
+            q, r = runs(ws)
+            first = len(ws) - len(read) - len(heard.split())
+            self.assertGreater(r[0][0], first + 9)
+            r = P.add_kin(r, ws, q, M)
+            self.assertEqual(len(r), 1)
+            self.assertLessEqual(r[0][0], first + 1)
+            self.assertIn(M.ref[q[r[0][0]]][:2], [(26, 70), (26, 71)])
+
+    def test_unheard_middle_is_kept_only_where_the_time_fits(self):
+        read = lambda a, b: [w for k in range(a, b) for w in ayah(19, k)]
+        fuzz = "بطلخ دغشر قسنط زلفحم خنذر".split()
+
+        def spoken(ws):                                       # each word takes time by its letters
+            t = 0.0
+            for w in ws:
+                w["s"], w["e"] = t, t + 0.12 * len(P.fold(w["w"]))
+                t = w["e"]
+            return ws
+
+        a, mid, b = read(2, 16), read(16, 24), read(24, 40)
+        whole = spoken(stream(a, mid, b))
+        talk = [dict(w) for w in whole]                       # other words in the very same time are not reading
+        for k in range(len(a), len(a) + len(mid)):
+            talk[k]["w"] = fuzz[k % 5]
+            whole[k]["w"] = "".join("ث" if (3 * i + k) % 10 < 3 else c for i, c in enumerate(P.fold(whole[k]["w"])))
+        q, r = runs(talk)
+        P.add_kin(r, talk, q, M)
+        self.assertLess(sum(bool(w.get("kin")) for w in talk), 6)
+        q, r = runs(whole)
+        self.assertEqual(len(P.add_kin(r, whole, q, M)), 1)
+        self.assertTrue(all(k in P.add_kin(r, whole, q, M)[0] for k in range(len(a), len(a) + len(mid))))
+        late = [dict(w) for w in whole]                       # talk that takes a minute and a half longer than the ayat
+        for k, w in enumerate(late):
+            w.pop("kin", None)
+            add = lambda n: 90 * min(max(n - len(a), 0), len(mid)) / len(mid)
+            w["s"], w["e"] = w["s"] + add(k), w["e"] + add(k + 1)
+        q, r = runs(late)
+        P.add_kin(r, late, q, M)
+        self.assertLess(sum(bool(w.get("kin")) for w in late), 6)
+
+    def test_lost_reading_is_found_in_the_whole_mushaf_and_talk_is_not(self):
+        def blur(w, k):                                       # every fourth letter wrong, so that no word matches well
+            f = P.fold(w)
+            return "".join("ث" if (i + k) % 4 == 0 else c for i, c in enumerate(f))
+
+        heard = [blur(w, k) for k, w in enumerate(w for a in range(41, 46) for w in ayah(29, a))]
+        ws = stream(heard)
+        q, r = [-1] * len(ws), []
+        r = P.add_kin(P.add_lost(r, ws, q, M), ws, q, M)
+        self.assertEqual({int(M.surah[q[i]]) for k in r for i in k}, {29})
+        self.assertGreater(sum(map(len, r)), 0.8 * len(ws))
+        talk = ("النهارده هنتكلم مع بعض عن الصبر وازاي الواحد يصبر على المشاكل اللي بتقابله في البيت والشغل وبعدين "
+                "نشوف مع بعض قصة حصلت زمان لواحد كان مسافر ومعاه فلوس كتير وضاعت منه في الطريق ورجع لأهله من غير حاجة")
+        ws = stream(talk)
+        self.assertEqual(P.add_lost([], ws, [-1] * len(ws), M), [])
+
+    def test_lone_end_of_a_fatiha_is_not_the_reading(self):
+        heard = "قه المص فيه صراط الذين انعم عليهم وان يغضوب عليهم ولا الضالين"      # its beginning was lost
+        ws = stream(heard, 2, ayah(16, 30), ayah(16, 31), ayah(16, 32), ayah(16, 33))
+        q, r = runs(ws)
+        self.assertEqual([int(M.surah[q[x[0]]]) for x in r], [1, 16])
+        self.assertIn(r[1][0] - len(heard.split()), (0, 1))
+        ws = stream(ayah(1, 1), ayah(26, 84), ayah(26, 85), ayah(26, 86), ayah(26, 87))          # ends with "mina d-dallin"
+        self.assertEqual(P.lone_ends(ws, [100] * len(ws), M), [])
+
+    def test_talk_beside_a_reading_is_not_kin(self):
+        talk = "ومن يضلل فلا هادي له وأشهد ولا إل وأشد أن محمدا عبده ورسوله نظم لحبثه ورسله يا أيام دينا نقط"
+        read = ayah(3, 102) + ayah(3, 103)
+        ws = stream(talk, 1, read, 1, talk)
+        q, r = runs(ws)
+        P.add_kin(r, ws, q, M)
+        self.assertLessEqual(sum(bool(w.get("kin")) for w in ws), 2)
+
     def test_loud_reading_without_words_is_not_a_rest(self):
         ws = [{"w": "ا", "s": 0, "e": 1}, {"w": "ب", "s": 9, "e": 10}, {"w": "ت", "s": 18, "e": 19}]
         db = np.full(400, -20.0)
@@ -94,6 +171,13 @@ class Matching(unittest.TestCase):
         with mock.patch.object(engine, "decode", lambda p: x), mock.patch.object(P, "tools", lambda: (M, None)):
             got = P.analyse("x", words=ws)["sections"]
         self.assertEqual([(s["from"][0], s["fatiha"]) for s in got], [(1, True), (28, False)])
+        ws = stream("الله اكبر", 20, ayah(24, 10), 9, "الله اكبر", 20, ayah(28, 29), ayah(28, 30), ayah(28, 31), ayah(28, 32), 1, "الله اكبر", 5)
+        x = np.zeros(int((ws[-1]["e"] + 5) * 16000), np.float32)
+        for w in ws:
+            x[int(w["s"] * 16000):int(w["e"] * 16000)] = np.random.default_rng(0).normal(0, .1, int(w["e"] * 16000) - int(w["s"] * 16000))
+        with mock.patch.object(engine, "decode", lambda p: x), mock.patch.object(P, "tools", lambda: (M, None)):
+            got = P.analyse("x", words=ws)["sections"]      # the first piece is dropped, and nothing stands before the next
+        self.assertEqual([s["from"][0] for s in got], [28])
 
     def test_allahu_akbar_is_ritual_except_in_the_ayah(self):
         ws = stream(ayah(22, 18), 1, "الله اكمر")
@@ -241,13 +325,26 @@ class Naming(unittest.TestCase):
             self.assertFalse(P.NUMBERED.fullmatch(n), n)
 
     def test_name_tells_the_surahs(self):
-        s = lambda a, b, **k: {"start": 0, "end": 100, "from": a, "to": b, "keep": True, "clear": 0.9, **k}
-        name = lambda *ss: P.surah_name(ss, M)
+        s = lambda a, b, **k: {"from": a, "to": b, "keep": True, "clear": 0.9, **k}
+
+        def name(*ss, stray=(), kin=False):
+            t, words = 0, []
+            for x in ss:
+                x["start"] = t
+                qs = [q for q, r in enumerate(M.ref) if x["from"] <= r[:2] <= x["to"]]
+                for q in [*(q for q, r in enumerate(M.ref) if r in stray), *qs]:
+                    words.append({"w": M.words[q], "s": t, "e": t + 1, "q": q, "kin": kin})
+                    t += 1
+                x["end"] = t
+            return P.surah_name({"sections": ss, "words": words}, M)
+
+        self.assertEqual(name(s((2, 194), (2, 203)), stray=[(73, 1, 0), (73, 2, 1), (74, 1, 0)]), "البقرة من 194 إلى 203")
         self.assertEqual(name(s((8, 15), (8, 23)), s((8, 24), (8, 29))), "الأنفال من 15 إلى 29")
-        self.assertEqual(name(s((53, 1), (54, 1))), "النجم")
+        self.assertEqual(name(s((53, 1), (54, 1)), stray=[(2, 1, 4)]), "النجم")
         self.assertEqual(name(s((51, 1), (52, 20)), s((52, 21), (52, 49))), "الذاريات والطور")
         self.assertEqual(name(s((78, 1), (82, 19)), s((83, 1), (86, 17))), "من النبأ إلى الطارق")
         self.assertIsNone(name(s((8, 15), (8, 23), clear=0.4)))
+        self.assertEqual(name(s((8, 15), (8, 23), clear=0.4), kin=True), "الأنفال من 15 إلى 23")
         self.assertIsNone(name(s((8, 15), (8, 23), keep=False)))
 
     def test_file_is_renamed_and_never_over_another(self):
@@ -255,7 +352,8 @@ class Naming(unittest.TestCase):
             old, other = Path(d) / "Voice 1.mp3", Path(d) / "النجم.mp3"
             old.write_text("old"), other.write_text("other")
             j = {"id": "a", "name": "Voice 1.m4a", "root": d, "path": "x", "target": str(old), "saved": True}
-            data = {"sections": [{"start": 0, "end": 9, "from": (53, 1), "to": (53, 62), "keep": True, "clear": 1}]}
+            data = {"sections": [{"start": 0, "end": 9, "from": (53, 1), "to": (53, 62), "keep": True, "clear": 1}],
+                    "words": [{"w": M.words[q], "s": 0, "e": 1, "q": q} for q, r in enumerate(M.ref) if r[0] == 53]}
             write = lambda src, keep, target: target.write_text("new")
             with mock.patch.object(app, "jobs", {"a": j}), mock.patch.object(P, "export", write), \
                     mock.patch.object(P, "tools", lambda: (M, None)):

@@ -2,6 +2,7 @@
 import json
 import re
 import threading
+from collections import Counter
 from difflib import SequenceMatcher
 from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
@@ -332,6 +333,24 @@ def lone_calls(words):
     return sum(len(p) <= 5 and any(w.endswith("الله") for w in p) for p in phrases)
 
 
+def lone_ends(words, path, m):
+    """Ends of Al-Fatiha whose beginning was too badly heard to find: [(first word that fits, last word)].
+
+    "wa la d-dallin" is said nowhere else in the Quran, so what follows it is the surah."""
+    last, ends = m.ref.index((2, 1, 0)) - 1, []
+    text = [(ord(c), q) for q in range(last, 3, -1) for c in fold(m.words[q])[::-1]]
+    for i in range(3, len(words)):
+        if 0 <= path[i] <= last or m.similarity(words[i]["w"], last) < 0.8 or fold(words[i - 1]["w"]) not in ("ولا", "لا") \
+                or max(m.similarity(words[k]["w"], last - 2) for k in range(max(0, i - 6), i - 1)) < 0.7:
+            continue
+        near = [k for k in range(i, max(-1, i - 40), -1) if words[i]["s"] - words[k]["s"] < 60 and not 0 <= path[k] <= last]
+        said = [(ord(c), k) for k in near for c in fold(words[k]["w"])[::-1]]
+        score, _, used = go_on([c for c, _ in said], np.array([c for c, _ in text]))
+        if score >= KIN:
+            ends.append((said[used - 1][1], i))
+    return ends
+
+
 def settle(words, path, m):
     """Correct the word-by-word match with what is known of a prayer: its takbirs and Fatihas."""
     mark_calls(words, path, m)
@@ -355,6 +374,10 @@ def settle(words, path, m):
         words[b]["over"], words[b]["tail"] = over, bool(k)
         for i in range(a, b + 1):
             path[i] = 4 + round((last - 4) * (i - a) / max(1, b - a))
+    for a, b in lone_ends(words, path, m):
+        words[b].update(over=0.0, tail=False)
+        for i in range(a, b + 1):
+            path[i] = max(4, last - (b - i))
     return path
 
 
@@ -381,11 +404,180 @@ def find_runs(words, path, m):
             good.append(r)
             continue
         sims = [m.similarity(words[i]["w"], path[i]) for i in r]
+        sims = [max(s, 0.7) if words[i].get("kin") else s for i, s in zip(r, sims)]
         strong = sum(s >= 0.7 for s in sims)
         letters = sum(len(fold(words[i]["w"])) for i, s in zip(r, sims) if s >= 0.7)
         if strong >= 4 and letters >= 16 and strong / len(r) >= 0.4:
             good.append(r)
     return good
+
+
+KIN, KIN_WORDS, KIN_REST = 8.0, 250, 8.0
+
+
+def go_on(said, text):
+    """How well the letters heard run along the text from its very start: (score, for each letter its place, letters used).
+
+    A right letter is worth 1, a wrong one costs 0.8 and one too many or missing 0.7. Where the ayat are the ones really
+    being read, however badly heard, this climbs (15 to 150 were measured); elsewhere in the mushaf it stays under 4.
+    """
+    at = np.arange(len(text) + 1) * 0.7
+    row, places, best = -at, [], (0.0, 0)
+    for k, c in enumerate(said):
+        v = np.concatenate([[row[0] - 0.7], np.maximum(row[:-1] + np.where(text == c, 1, -0.8), row[1:] - 0.7)])
+        row = np.maximum.accumulate(v + at) - at
+        places.append(int(row.argmax()))
+        if row[places[-1]] > best[0]:
+            best = float(row[places[-1]]), k + 1
+    return best[0], places, best[1]
+
+
+def trace(words, path, m, walk, near, p):
+    """Give the words of walk, taken in order, their places among the text words near, as far as their letters go
+    along. Returns how many steps that was, less one, or None where they are something else."""
+    step = 1 if walk[-1] > walk[0] else -1
+    said = [(ord(c), n) for n, k in enumerate(walk) for c in fold(words[k]["w"])[::step]]
+    text = [(c, q) for q in near for c in m.letters[m.upto[q]:m.upto[q + 1]][::step]]
+    score, places, used = go_on([c for c, _ in said], np.array([c for c, _ in text]))
+    if score < KIN:
+        return None
+    to = [text[max(0, x - 1)][1] for x in places[:used]]
+    for (_, n), q in zip(said, to):
+        p = max(p, min(q, to[-1])) if step > 0 else min(p, max(q, to[-1]))
+        path[walk[n]], words[walk[n]]["kin"] = p, True
+    return said[used - 1][1]
+
+
+LOST_WORDS, LOOKS = 50, 12
+
+
+def add_lost(runs, words, path, m):
+    """Look for reading so badly heard that not one ayah of it was found word by word.
+
+    Every stretch left out is searched for near the readings beside it, and a dozen clips of what remains
+    in the whole mushaf. Talk scores up to 15 there and up to 20 now and then; reading 22 to 50."""
+    held, stretches, cur = {k for r in runs for k in range(r[0], r[-1] + 1)}, [], []
+    for k in range(len(words) + 1):
+        out = k == len(words) or k in held or is_ritual(words, k)
+        if cur and (out or rest(words, k) > KIN_REST):
+            stretches.append(cur)
+            cur = []
+        if not out:
+            cur.append(k)
+    clips = [s[a:a + LOST_WORDS] for s in stretches for a in range(0, max(1, len(s) - LOST_WORDS // 2), LOST_WORDS) if len(s) >= LOST_WORDS // 2]
+    found, rest_of = False, []
+
+    def look(clip, lo, hi, enough, margin):
+        said = [(ord(c), k) for k in clip for c in fold(words[k]["w"])]
+        score, other, k, p = m.seek([c for c, _ in said], lo, hi)
+        if score < enough or score - other < margin or m.surah[p] == 1:
+            return False
+        walk = [n for n in clip if n <= said[k][1]][::-1]
+        return len(walk) > 3 and trace(words, path, m, walk, [q for q in range(p, max(-1, p - 4 * LOST_WORDS), -1) if m.surah[q] != 1], p) is not None
+
+    for clip in clips:
+        beside = [m.surah[path[r[0]]] for r in (max((r for r in runs if r[0] < clip[0]), default=None, key=lambda r: r[0]),
+                                                min((r for r in runs if r[0] > clip[0]), default=None, key=lambda r: r[0])) if r]
+        near = [int(s) for s in beside if s != 1]
+        if near and max(near) - min(near) < 4:
+            lo, hi = np.flatnonzero((m.surah >= max(2, min(near) - 1)) & (m.surah <= max(near) + 1))[[0, -1]]
+            if look(clip, int(lo), int(hi) + 1, 16, 5):
+                found = True
+                continue
+        rest_of.append(clip)
+    for n in sorted({int(v) for v in np.linspace(0, len(rest_of) - 1, min(LOOKS, len(rest_of)))}):
+        found = look(rest_of[n], 0, None, 22, 7) or found
+    return find_runs(words, path, m) if found else runs
+
+
+def add_kin(runs, words, path, m):
+    """Follow each reading over badly heard words around it, as long as their letters go along the mushaf.
+
+    Word by word such words match nothing, and the ayat would be cut out of the reading."""
+    home = {i: n for n, r in enumerate(runs) for i in range(r[0], r[-1] + 1)}
+    for r in runs:
+        if m.surah[path[r[0]]] == 1:
+            continue
+        for step, i in ((1, r[-1]), (-1, r[0])):
+            p = path[i]
+            while True:
+                walk, k = [], i
+                while len(walk) < KIN_WORDS and 0 <= k + step < len(words) and k + step not in home \
+                        and not is_ritual(words, k + step) and rest(words, max(k, k + step)) <= KIN_REST:
+                    k += step
+                    walk.append(k)
+                near = [q for q in range(p + step, p + step * (len(walk) * 5 // 2 + 40), step) if 0 <= q < len(m.words) and m.surah[q] != 1]
+                last = trace(words, path, m, walk, near, p) if len(walk) > 2 and near else None
+                if last is None:
+                    break
+                home.update((k, -1) for k in walk[:last + 1])
+                i, p = walk[last], path[walk[last]]
+                if last < 0.8 * KIN_WORDS:
+                    break
+    return add_paced(find_runs(words, path, m), words, path, m)
+
+
+SAID_WORDS, SAID_BY = 40, 1.5
+
+
+def goes_along(words, between, p, q, m):
+    """How much better the words heard fit the ayat from p to q than other places in the mushaf.
+
+    Taken 40 words at a time, at the place each piece would have. Reading that was hardly understood still gives
+    2.3 to 13 on average, and talk between two quoted ayat 0.7 at most. None where there is too little to tell."""
+    if len(between) <= SAID_WORDS:
+        return None
+    gains, size = [], 4 * SAID_WORDS
+    for a in range(0, len(between), SAID_WORDS):
+        ks = [k for k in between[a:a + SAID_WORDS] if not is_ritual(words, k)]
+        said = [ord(c) for k in ks for c in fold(words[k]["w"])]
+        if len(ks) < 12:
+            continue
+        mid = p + (q - p) * (a + len(ks) // 2) // len(between)
+        fits = [m.seek(said, lo, lo + size)[0] for lo in (max(0, min(mid - size // 2, len(m.words) - size)),
+                                                         *((mid + far) % (len(m.words) - size) for far in (9000, 23000, 41000, 52000, 65000)))]
+        gains.append(fits[0] - sum(fits[1:]) / 5)
+    return sum(gains) / len(gains) if gains else None
+
+
+def add_paced(runs, words, path, m):
+    """Fill between two readings when the time between them is what the ayat between them need at this pace.
+
+    So a long reading stays whole where its middle was hardly understood. Ruku and Al-Fatiha in between take
+    far longer than the ayat left out, which are then none."""
+    quran = lambda r: m.surah[path[r[0]]] != 1
+    paces = [(words[r[-1]]["e"] - words[r[0]]["s"]) / (m.upto[path[r[-1]] + 1] - m.upto[path[r[0]]])
+             for r in runs if len(r) >= 30 and quran(r) and path[r[-1]] - path[r[0]] > 20]
+    paces = [v for v in paces if v > 0.04]                 # anything faster only jumps between quoted ayat
+    if not paces:
+        return runs
+    pace, i, filled = float(np.median(paces)), 0, False
+    while i < len(runs):
+        a, step = runs[i][-1], 1
+        for j in range(i + 1, len(runs)) if quran(runs[i]) else ():
+            b = runs[j][0]
+            if not quran(runs[j]):
+                break
+            p, q, between = path[a], path[b], range(a + 1, b)
+            time = words[b]["s"] - words[a]["e"] - sum(g for k in range(a + 1, b + 1) if (g := rest(words, k)) > 6)
+            due = (m.upto[q] - m.upto[p + 1]) * pace if q > p else 0
+            if due > 2 and abs(time - due) < max(6, 0.2 * due) and \
+                    (time < 45 if (gain := goes_along(words, between, p, q, m)) is None else gain >= SAID_BY):
+                for k in between:
+                    if words[k].get("call") and all(rest(words, n) < 8 for n in range(k + 1, min(k + 4, b + 1))):
+                        words[k].pop("call")       # a word of the reading, not a takbir
+                for k in between:
+                    if is_ritual(words, k):
+                        path[k] = -1
+                    else:
+                        share = (words[k]["s"] - words[a]["e"]) / (words[b]["s"] - words[a]["e"])
+                        path[k], words[k]["kin"] = p + 1 + int((q - p - 1) * min(share, 0.999)) if q > p + 1 else p, True
+                step, filled = j - i, True
+                break
+            if len(runs[j]) >= 40:
+                break
+        i += step
+    return find_runs(words, path, m) if filled else runs
 
 
 PAUSE, LONG_PAUSE = 2.5, 6.0
@@ -625,8 +817,11 @@ def analyse(path, progress=lambda stage, f: None, words=None):
     else:
         where = align(m, [w["w"] for w in words])
     mark_rests(words, db)
+    for i, w in enumerate(words):
+        if w.pop("kin", False):    # placed by an earlier run
+            where[i] = -1
     where = settle(words, where, m)
-    runs = add_short(find_runs(words, where, m), words, where, m)
+    runs = add_short(add_kin(add_lost(find_runs(words, where, m), words, where, m), words, where, m), words, where, m)
     is_fatiha = [bool(m.surah[where[r[0]]] == 1) for r in runs]
     praying = any(is_fatiha) or lone_calls(words) >= 2
     sections = []
@@ -637,9 +832,9 @@ def analyse(path, progress=lambda stage, f: None, words=None):
         between = range(lo + 1, r[0])
         follows = bool(n and is_fatiha[n - 1] and not is_fatiha[n]) \
             and not any(is_ritual(words, k) for k in between if fold(words[k]["w"]) != "امين")
-        a, b = widen(r, words, where, m, lo, hi, follows, any(is_fatiha[:n]))
+        a, b = widen(r, words, where, m, lo, hi, follows, any(is_fatiha[:n]) or praying and len(r) >= 60)
         level = np.median(db[int(words[a]["s"] * RATE / HOP):int(words[b]["e"] * RATE / HOP) + 1])
-        floor = max([sections[-1]["end"] if n and not is_fatiha[n - 1] else 0.0]
+        floor = max([sections[-1]["end"] if sections and not is_fatiha[n - 1] else 0.0]
                     + ([words[lo]["e"]] if n else []) + [words[k]["e"] for k in between if k < a and is_ritual(words, k)])
         if follows:
             floor = max(floor, words[lo].get("over", 0.0))
@@ -669,6 +864,8 @@ def analyse(path, progress=lambda stage, f: None, words=None):
             else:
                 start = sections[-1]["end"]
         ps = [where[i] for i in r]
+        many = Counter(int(m.surah[p]) for p in ps)            # a few stray words do not name another surah
+        ps = [p for p in ps if many[int(m.surah[p])] >= min(6, len(ps) // 3)]
         # The same reading goes on, over sound the model wrote nothing for.
         joined = bool(sections and 0 <= ps[0] - where[runs[n - 1][-1]] < 60 and 0 < start - sections[-1]["end"] < 40
                       and not any(is_ritual(words, k) for k in between)
@@ -680,7 +877,7 @@ def analyse(path, progress=lambda stage, f: None, words=None):
         goes_on = joined or n and (is_fatiha[n - 1] or 0 <= ps[0] - where[runs[n - 1][-1]] < 300)
         if praying and not is_fatiha[n] and not goes_on and end - start < 25:
             continue
-        sims = [m.similarity(words[i]["w"], where[i]) for i in r]
+        sims = [m.similarity(words[i]["w"], where[i]) for i in r if not words[i].get("kin")] or [0.0]
         sections.append({"id": n, "start": round(start, 2), "end": round(end, 2),
                          "from": m.ref[ps[0]][:2], "to": m.ref[ps[-1]][:2], "fatiha": is_fatiha[n], "joined": joined, "unsure": bool(words[r[0]].get("unsure")),
                          "clear": round(float(np.mean(sims)), 2)})
@@ -794,30 +991,46 @@ def title(sec):
 NUMBERED = re.compile(r"(voice|rec|record|recording|audio|aud|sound|track|تسجيل|تسجيل صوتي|صوت|ملف)?[\s\d()_.\-]*", re.I)
 
 
-def surah_name(sections, m):
-    """What to call a file whose own name is only a number: its surahs, or None where they are not sure."""
-    keep = [s for s in sections if s["keep"]]
-    sure = [s for s in keep if not s.get("unsure") and s["clear"] >= 0.6]
+def surah_name(data, m):
+    """What to call a file whose own name is only a number: its surahs, or None where they are not sure.
+
+    Told by the words really read, not by the two ends of a part: a few stray words can match any surah."""
+    keep = [s for s in data["sections"] if s["keep"]]
+    # Badly heard words that go along the ayat letter by letter name their surah as surely as clear ones.
+    along = lambda s: sum(bool(w.get("kin")) and s["start"] <= w["s"] < s["end"] for w in data["words"])
+    sure = [s for s in keep if not s.get("unsure") and (s["clear"] >= 0.6 or along(s) >= 20)]
     long = lambda ss: sum(s["end"] - s["start"] for s in ss)
     if not sure or long(sure) < 0.5 * long(keep):
         return None
-    ayat = {}
-    for s in sure:
-        (a, x), (b, y) = s["from"], s["to"]
-        if b > a and y == 1:       # the last words ran on into the first ayah of the next surah
-            b, y = b - 1, 999
-        for k in range(a, b + 1):
-            lo, hi = ayat.get(k, (999, 0))
-            ayat[k] = min(lo, x if k == a else 1), max(hi, y if k == b else 999)
-    ks = list(ayat)
-    if len(ks) == 1:
-        (lo, hi), end = ayat[ks[0]], max(y for s, y in m.ayah_len if s == ks[0])
-        hi = min(hi, end)
+    read = [w["q"] for w in data["words"] if w.get("q", -1) >= 0 and any(s["start"] - 0.2 <= w["s"] < s["end"] for s in sure)]
+    count = Counter(int(m.surah[q]) for q in read if m.surah[q] != 1)
+    if not count:
+        return None
+    total, size = sum(count.values()), {k: int((m.surah == k).sum()) for k in count}
+    most = max(count.values()) >= 0.5 * total
+    ks = [k for k, n in count.items() if n >= max(5, 0.1 * total) or not most and n >= 0.6 * size[k]]
+    if not ks:
+        return None
+    if len(ks) == 1 and most:
+        s, end = ks[0], max(y for k, y in m.ayah_len if k == ks[0])
+        ayat = Counter(m.ref[q][1] for q in read if m.surah[q] == s)
+        real = [y for y, n in ayat.items() if n >= min(3, m.ayah_len[s, y])] or list(ayat)
+        blocks = []
+        for y in sorted(real):         # a few words like those of a far ayah are not that ayah
+            if not blocks or y - blocks[-1][-1] > 10:
+                blocks.append([])
+            blocks[-1].append(y)
+        said = lambda b: sum(ayat[y] for y in b)
+        blocks = [b for b in blocks if said(b) >= 0.1 * said(real)]
+        lo, hi = blocks[0][0], blocks[-1][-1]
         where = "" if lo <= 2 and hi >= end - 1 else f" آية {lo}" if lo == hi else f" من {lo} إلى {hi}"
-        return SURAHS[ks[0] - 1] + where
+        return SURAHS[s - 1] + where
     if len(ks) > 3 and max(ks) - min(ks) < len(ks) + 2:
         return f"من {SURAHS[min(ks) - 1]} إلى {SURAHS[max(ks) - 1]}"
-    return " و".join(SURAHS[k - 1] for k in ks[:3]) + (" وغيرها" if len(ks) > 3 else "")
+    if len(ks) == 1:                   # a talk quoting from many places
+        ks = [k for k, n in count.items() if n >= 5]
+    top = sorted(ks, key=count.get)[-3:]
+    return " و".join(SURAHS[k - 1] for k in ks if k in top) + (" وغيرها" if len(ks) > 3 else "")
 
 
 def safe_name(t):
